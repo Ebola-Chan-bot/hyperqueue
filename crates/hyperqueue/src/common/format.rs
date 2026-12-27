@@ -44,6 +44,7 @@ pub fn server_lost_policy_to_str(policy: &ServerLostPolicy) -> &str {
     match policy {
         ServerLostPolicy::Stop => "stop",
         ServerLostPolicy::FinishRunning => "finish-running",
+        ServerLostPolicy::Reconnect => "reconnect",
     }
 }
 

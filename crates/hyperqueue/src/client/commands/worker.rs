@@ -73,6 +73,7 @@ pub enum ManagerOpts {
 pub enum ArgServerLostPolicy {
     Stop,
     FinishRunning,
+    Reconnect,
 }
 
 impl From<ArgServerLostPolicy> for ServerLostPolicy {
@@ -80,6 +81,7 @@ impl From<ArgServerLostPolicy> for ServerLostPolicy {
         match policy {
             ArgServerLostPolicy::Stop => ServerLostPolicy::Stop,
             ArgServerLostPolicy::FinishRunning => ServerLostPolicy::FinishRunning,
+            ArgServerLostPolicy::Reconnect => ServerLostPolicy::Reconnect,
         }
     }
 }

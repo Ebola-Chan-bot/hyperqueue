@@ -62,7 +62,7 @@ pub mod worker {
     pub use crate::internal::worker::configuration::ServerLostPolicy;
     pub use crate::internal::worker::configuration::WorkerConfiguration;
 
-    pub use crate::internal::worker::rpc::run_worker;
+    pub use crate::internal::worker::rpc::{run_worker, 运行可刷新入口工作者};
 }
 
 pub mod task {

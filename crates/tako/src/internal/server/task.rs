@@ -18,7 +18,8 @@ use crate::internal::server::taskmap::TaskMap;
 use crate::{InstanceId, Priority};
 use crate::{TaskId, static_assert_size};
 
-#[cfg_attr(test, derive(Eq, PartialEq, Clone))]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+#[cfg_attr(test, derive(Eq, PartialEq))]
 pub enum TaskRuntimeState {
     Waiting {
         unfinished_deps: u32,
@@ -174,6 +175,7 @@ impl Task {
     #[inline]
     pub(crate) fn priority(&self) -> Priority {
         Priority::from_user_priority(self.configuration.user_priority)
+            .add_inverted_priority_u32(self.id.job_id().as_num())
     }
 
     #[inline]

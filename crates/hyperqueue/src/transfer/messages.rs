@@ -64,6 +64,7 @@ pub enum FromClientMessage {
 
     PruneJournal,
     FlushJournal,
+    恢复派发,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, Hash, PartialEq, Eq)]

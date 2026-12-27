@@ -27,6 +27,8 @@ pub(crate) struct WorkerState {
     pub(crate) blocked_requests: Set<(ResourceRqId, ResourceVariantId)>,
     pub(crate) running_tasks: TaskMap,
     pub(crate) prefilled_tasks: Map<ResourceRqId, Vec<Task>>,
+    pub(crate) 任务边界让位: bool,
+    pub(crate) 任务边界退出: std::rc::Rc<tokio::sync::Notify>,
 
     pub(crate) worker_id: WorkerId,
     pub(crate) worker_addresses: Map<WorkerId, String>,
@@ -245,6 +247,8 @@ impl WorkerStateRef {
             blocked_requests: Set::new(),
             running_tasks: Default::default(),
             prefilled_tasks: Default::default(),
+            任务边界让位: false,
+            任务边界退出: std::rc::Rc::new(tokio::sync::Notify::new()),
             start_time: now,
             resource_id_map: resource_map,
             resource_rq_map,

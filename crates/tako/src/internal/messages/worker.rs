@@ -85,6 +85,7 @@ pub enum ToWorkerMessage {
     SetOverviewIntervalOverride(Option<Duration>),
     NewResourceRequest(ResourceRqId, ResourceRequestVariants),
     Stop,
+    核对运行实例([u8; 16]),
 }
 
 #[derive(Deserialize, Serialize, Debug)]
@@ -159,6 +160,7 @@ pub enum FromWorkerMessage {
     Heartbeat,
     Stop(WorkerStopReason),
     Notify(WorkerNotifyMessage),
+    运行实例 { 轮次: [u8; 16], 任务: Vec<(TaskId, InstanceId, ResourceVariantId, Vec<WorkerId>)> },
 }
 
 #[derive(Serialize, Deserialize, Debug, Default)]

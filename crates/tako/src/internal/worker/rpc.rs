@@ -8,7 +8,10 @@ use bytes::{Bytes, BytesMut};
 use futures::{SinkExt, Stream, StreamExt};
 use orion::aead::SecretKey;
 use orion::aead::streaming::StreamOpener;
+use orion::util::secure_rand_bytes;
+use serde::de::DeserializeOwned;
 use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
 use tokio::time::timeout;
 use tokio::time::{MissedTickBehavior, sleep};
 
@@ -73,10 +76,14 @@ pub async fn connect_to_server_and_authenticate(
     server_addresses: &[SocketAddr],
     secret_key: Option<Arc<SecretKey>>,
 ) -> crate::Result<ConnectionDescriptor> {
+    let (stream, address) = connect_to_server(server_addresses).await?;
+    认证工作者连接(stream, address, secret_key).await
+}
+
+async fn 认证工作者连接(stream: TcpStream, address: SocketAddr, secret_key: Option<Arc<SecretKey>>) -> crate::Result<ConnectionDescriptor> {
     if secret_key.is_none() {
         log::warn!("No worker key: Unauthenticated and unencrypted connection to server");
     }
-    let (stream, address) = connect_to_server(server_addresses).await?;
     let (mut writer, mut reader) = make_protocol_builder().new_framed(stream).split();
     let (sealer, opener) =
         do_authentication(0, "worker", "server", secret_key, &mut writer, &mut reader).await?;
@@ -102,23 +109,27 @@ pub async fn connect_to_server_and_authenticate(
 const REGISTRATION_MAX_ATTEMPTS: u32 = 8;
 const REGISTRATION_RETRY_DELAY: Duration = Duration::from_secs(10);
 
-async fn connect_and_register(
+async fn connect_and_register<回复: DeserializeOwned>(
     scheduler_addresses: &[SocketAddr],
     secret_key: Option<Arc<SecretKey>>,
-    configuration: &WorkerConfiguration,
-) -> crate::Result<(ConnectionDescriptor, WorkerRegistrationResponse)> {
+    message: &ConnectionRegistration,
+) -> crate::Result<(ConnectionDescriptor, 回复)> {
+    let 连接 = if matches!(message, ConnectionRegistration::重连工作者 { .. }) {
+        let 流 = timeout(Duration::from_secs(3), TcpStream::connect(scheduler_addresses)).await.map_err(|_| "连接当前 HQ 入口超时")??;
+        let 地址 = 流.peer_addr()?;
+        认证工作者连接(流, 地址, secret_key).await?
+    } else {
+        connect_to_server_and_authenticate(scheduler_addresses, secret_key).await?
+    };
     let ConnectionDescriptor {
         address,
         mut sender,
         mut receiver,
         mut opener,
         mut sealer,
-    } = connect_to_server_and_authenticate(scheduler_addresses, secret_key).await?;
+    } = 连接;
 
-    let message = ConnectionRegistration::Worker(RegisterWorker {
-        configuration: configuration.clone(),
-    });
-    let data = serialize(&message)?.into();
+    let data = serialize(message)?.into();
     sender.send(seal_message(&mut sealer, data)).await?;
 
     let response = timeout(Duration::from_secs(15), receiver.next())
@@ -131,7 +142,7 @@ async fn connect_and_register(
                 "Connection closed without receiving registration response".into(),
             )
         })??;
-    let response: WorkerRegistrationResponse = open_message(&mut opener, &response)?;
+    let response = open_message(&mut opener, &response)?;
 
     Ok((
         ConnectionDescriptor {
@@ -148,10 +159,10 @@ async fn connect_and_register(
 async fn connect_and_register_with_retry(
     scheduler_addresses: &[SocketAddr],
     secret_key: Option<Arc<SecretKey>>,
-    configuration: &WorkerConfiguration,
+    注册: &ConnectionRegistration,
 ) -> crate::Result<(ConnectionDescriptor, WorkerRegistrationResponse)> {
     for attempt in 1..=REGISTRATION_MAX_ATTEMPTS {
-        match connect_and_register(scheduler_addresses, secret_key.clone(), configuration).await {
+        match connect_and_register(scheduler_addresses, secret_key.clone(), 注册).await {
             Ok(result) => return Ok(result),
             // A deterministic rejection (wrong secret key, incompatible protocol/role) will
             // reproduce identically on every attempt; retrying only delays reporting a
@@ -177,24 +188,40 @@ const MAX_WAIT_FOR_RUNNING_TASKS_SHUTDOWN: Duration = Duration::from_secs(5);
 /// The worker will attempt to clean up after itself once it's stopped or once stop_flag is notified.
 pub async fn run_worker(
     scheduler_addresses: Vec<SocketAddr>,
-    mut configuration: WorkerConfiguration,
+    configuration: WorkerConfiguration,
     secret_key: Option<Arc<SecretKey>>,
+    launcher_setup: impl Fn(&str, WorkerId) -> Box<dyn TaskLauncher>,
+    stop_flag: Arc<Notify>,
+) -> crate::Result<((WorkerId, WorkerConfiguration), impl Future<Output = crate::Result<()>>)> {
+    运行可刷新入口工作者(move || std::future::ready(Ok((scheduler_addresses.clone(), secret_key.clone()))), configuration, launcher_setup, stop_flag).await
+}
+
+pub async fn 运行可刷新入口工作者<入口结果: Future<Output = crate::Result<(Vec<SocketAddr>, Option<Arc<SecretKey>>)>>>(
+    读取入口: impl Fn() -> 入口结果,
+    mut configuration: WorkerConfiguration,
     launcher_setup: impl Fn(&str, WorkerId) -> Box<dyn TaskLauncher>,
     stop_flag: Arc<Notify>,
 ) -> crate::Result<(
     (WorkerId, WorkerConfiguration),
     impl Future<Output = crate::Result<()>>,
 )> {
+    let (scheduler_addresses, secret_key) = 读取入口().await?;
     let (_listener, port) = start_listener().await?;
     configuration.listen_address = format!("{}:{}", configuration.hostname, port);
+    let 重连标识 = if matches!(configuration.on_server_lost, ServerLostPolicy::Reconnect) {
+        if secret_key.is_none() {
+            return Err("工作者保活重连需要已认证的 HQ 服务".into());
+        }
+        let mut 标识 = [0; 16];
+        secure_rand_bytes(&mut 标识).map_err(|_| "无法生成工作者重连标识")?;
+        Some(标识)
+    } else {
+        None
+    };
+    let 注册 = RegisterWorker { configuration: configuration.clone() };
+    let 注册 = if let Some(标识) = 重连标识 { ConnectionRegistration::注册可重连工作者 { 注册, 标识 } } else { ConnectionRegistration::Worker(注册) };
     let (
-        ConnectionDescriptor {
-            sender,
-            receiver,
-            opener,
-            sealer,
-            ..
-        },
+        初次连接,
         WorkerRegistrationResponse {
             worker_id,
             other_workers,
@@ -204,10 +231,10 @@ pub async fn run_worker(
             server_uid,
             worker_overview_interval_override,
         },
-    ) = connect_and_register_with_retry(&scheduler_addresses, secret_key.clone(), &configuration)
+    ) = connect_and_register_with_retry(&scheduler_addresses, secret_key.clone(), &注册)
         .await?;
 
-    let (queue_sender, queue_receiver) = tokio::sync::mpsc::unbounded_channel::<Bytes>();
+    let (queue_sender, queue_receiver) = unbounded_channel::<Bytes>();
     let heartbeat_interval = configuration.heartbeat_interval;
     let retract_check_interval = configuration.retract_check_interval;
     let time_limit = configuration.time_limit;
@@ -215,7 +242,7 @@ pub async fn run_worker(
     let (worker_id, state_ref) = {
         sync_worker_configuration(&mut configuration, server_idle_timeout);
 
-        let comm = WorkerComm::new(queue_sender);
+        let comm = WorkerComm::new(queue_sender, 重连标识.is_some());
         let launcher = launcher_setup(&server_uid, worker_id);
         let state_ref = WorkerStateRef::new(
             comm,
@@ -241,7 +268,6 @@ pub async fn run_worker(
     let local_conn_listener = state_ref.get().lc_state.borrow().create_listener()?;
     let local_comm_fut = handle_local_comm(local_conn_listener, state_ref.clone());
 
-    let heartbeat_fut = heartbeat_process(heartbeat_interval, state_ref.clone());
     let retract_check_fut = retract_check_process(retract_check_interval, state_ref.clone());
     let overview_fut = send_overview_loop(state_ref.clone());
 
@@ -249,57 +275,26 @@ pub async fn run_worker(
         None => Either::Left(futures::future::pending::<()>()),
         Some(d) => Either::Right(tokio::time::sleep(d)),
     };
-    let future = async move {
-        let send_loop = forward_queue_to_sealed_sink(queue_receiver, sender, sealer);
-        tokio::pin! {
-            let send_loop = send_loop;
-        }
-
-        let result: crate::Result<Option<FromWorkerMessage>> = tokio::select! {
-            r = worker_message_loop(state_ref.clone(), receiver, opener) => {
-                log::debug!("Server read connection has disconnected");
-                r.map(|_| None)
-            }
-            r = &mut send_loop => {
-                log::debug!("Server write connection has disconnected");
-                r.map_err(|e| e.into()).map(|_| None)
-            },
+    let 任务边界退出 = state_ref.get().任务边界退出.clone();
+    let 停止通知 = async move {
+        tokio::select! {
             _ = time_limit_fut => {
                 log::info!("Time limit reached");
-                Ok(Some(FromWorkerMessage::Stop(WorkerStopReason::TimeLimitReached)))
+                WorkerStopReason::TimeLimitReached
             }
             _ = stop_flag.notified() => {
                 log::info!("Worker received an external stop notification");
-                Ok(Some(FromWorkerMessage::Stop(WorkerStopReason::Interrupted)))
+                WorkerStopReason::Interrupted
             }
-            _ = heartbeat_fut => { unreachable!() }
+        }
+    };
+    let future = async move {
+        let 网络 = 保持工作者连接(state_ref.clone(), (初次连接, queue_receiver), 读取入口, 重连标识, heartbeat_interval, 停止通知, 任务边界退出);
+        let result = tokio::select! {
+            result = 网络 => result,
             _ = retract_check_fut => { unreachable!() }
             _ = overview_fut => { unreachable!() }
             _ = local_comm_fut => { unreachable!() }
-        };
-
-        // Handle sending stop info to the server and finishing running tasks gracefully.
-        let result = match result {
-            Ok(Some(msg)) => {
-                // Worker wants to end gracefully, send message to the server
-                {
-                    state_ref.get_mut().comm().send_message_to_server(msg);
-                    state_ref.get_mut().comm().drop_sender();
-                }
-                send_loop.await?;
-                Ok(())
-            }
-            Ok(None) => {
-                // Graceful shutdown from server
-                Ok(())
-            }
-            Err(e) => {
-                // Server has disconnected
-                tokio::select! {
-                    r = finish_tasks_on_server_lost(state_ref.clone()) => r
-                }
-                Err(e)
-            }
         };
 
         // At this point, there can still be some tasks that are running.
@@ -320,10 +315,108 @@ pub async fn run_worker(
     Ok(((worker_id, configuration), future))
 }
 
+async fn 保持工作者连接<入口结果: Future<Output = crate::Result<(Vec<SocketAddr>, Option<Arc<SecretKey>>)>>>(
+    状态: WorkerStateRef,
+    初次连接: (ConnectionDescriptor, UnboundedReceiver<Bytes>),
+    读取入口: impl Fn() -> 入口结果,
+    重连标识: Option<[u8; 16]>,
+    心跳间隔: Duration,
+    停止通知: impl Future<Output = WorkerStopReason>,
+    边界退出: Rc<Notify>,
+) -> crate::Result<()> {
+    let 工作者 = 状态.get().worker_id;
+    let 读超时 = 重连标识.map(|_| (心跳间隔 * 3).max(Duration::from_secs(5)));
+    let mut 连接 = 初次连接;
+    let mut 停止通知 = std::pin::pin!(停止通知);
+    let mut 边界待退出 = false;
+    loop {
+        let 错误 = {
+            let (ConnectionDescriptor { sender, mut receiver, mut opener, sealer, .. }, 队列) = 连接;
+            let mut 发送 = std::pin::pin!(forward_queue_to_sealed_sink(队列, sender, sealer));
+            let 结果: crate::Result<Option<WorkerStopReason>> = if 边界待退出 {
+                Ok(Some(WorkerStopReason::Interrupted))
+            } else {
+                tokio::select! {
+                    结果 = worker_message_loop(状态.clone(), &mut receiver, &mut opener, 读超时) => 结果.map(|()| None),
+                    结果 = &mut 发送 => Err(结果.err().map(crate::Error::from).unwrap_or_else(|| "工作者发送通道已关闭".into())),
+                    原因 = &mut 停止通知 => Ok(Some(原因)),
+                    _ = 边界退出.notified() => Ok(Some(WorkerStopReason::Interrupted)),
+                    _ = heartbeat_process(心跳间隔, 状态.clone()) => unreachable!(),
+                }
+            };
+            match 结果 {
+                Ok(None) if 重连标识.is_none() => return Ok(()),
+                Ok(原因) => {
+                    if 重连标识.is_some() && !cancel_running_tasks_on_worker_end(状态.clone()).await {
+                        return Err("任务未确认停止，不释放服务端任务分配".into());
+                    }
+                    状态.get_mut().comm().send_message_to_server(FromWorkerMessage::Stop(原因.unwrap_or(WorkerStopReason::Interrupted)));
+                    if 重连标识.is_some() {
+                        let 确认停止 = async {
+                            while !状态.get_mut().comm().全部已确认() {
+                                let 数据 = receiver.next().await.ok_or("连接关闭前未确认工作者停止")??;
+                                状态.get_mut().comm().仅接收确认(&mut opener, &数据)?;
+                            }
+                            Ok(())
+                        };
+                        let 确认结果 = timeout(MAX_WAIT_FOR_RUNNING_TASKS_SHUTDOWN, async {
+                            tokio::select! {
+                                结果 = 确认停止 => 结果,
+                                结果 = &mut 发送 => Err(结果.err().map(crate::Error::from).unwrap_or_else(|| "发送通道关闭前未确认工作者停止".into())),
+                            }
+                        }).await.map_err(|_| "等待工作者停止确认超时");
+                        状态.get_mut().comm().drop_sender();
+                        return 确认结果?;
+                    }
+                    状态.get_mut().comm().drop_sender();
+                    return timeout(MAX_WAIT_FOR_RUNNING_TASKS_SHUTDOWN, 发送).await.map_err(|_| "发送工作者停止通知超时")?.map_err(Into::into);
+                }
+                Err(错误) => 错误,
+            }
+        };
+        状态.get_mut().comm().drop_sender();
+        let Some(标识) = 重连标识 else {
+            finish_tasks_on_server_lost(状态.clone()).await;
+            return Err(错误);
+        };
+        log::warn!("工作者 {工作者} 与原服务失联，保留运行任务并尝试重连：{错误}");
+        let 注册 = ConnectionRegistration::重连工作者 { 工作者, 标识 };
+        let 重连 = async {
+            loop {
+                let 尝试 = async {
+                    let (服务地址, 密钥) = 读取入口().await?;
+                    let 密钥 = 密钥.ok_or("新入口未提供认证密钥，拒绝重连")?;
+                    connect_and_register::<WorkerId>(&服务地址, Some(密钥), &注册).await
+                };
+                match timeout(Duration::from_secs(20), 尝试).await {
+                    Ok(Ok((连接, 编号))) if 编号 == 工作者 => break 连接,
+                    Ok(Ok(_)) => log::warn!("工作者 {工作者} 拒绝与原编号不一致的重连回复"),
+                    Ok(Err(错误)) => log::debug!("工作者 {工作者} 暂未重连：{错误}"),
+                    Err(_) => log::debug!("工作者 {工作者} 重连超时"),
+                }
+                sleep(Duration::from_secs(2)).await;
+            }
+        };
+        let mut 重连 = std::pin::pin!(重连);
+        let 新连接 = loop {
+            tokio::select! {
+                新连接 = &mut 重连 => break 新连接,
+                _ = &mut 停止通知 => return Err("工作者在重连前收到停止通知，服务端保留任务分配".into()),
+                _ = 边界退出.notified(), if !边界待退出 => 边界待退出 = true,
+            }
+        };
+        let (发送端, 接收端) = unbounded_channel();
+        状态.get_mut().comm().重接(发送端)?;
+        连接 = (新连接, 接收端);
+        log::info!("工作者 {工作者} 已重连原服务");
+    }
+}
+
 async fn finish_tasks_on_server_lost(state: WorkerStateRef) {
     let on_server_lost = state.get().configuration.on_server_lost.clone();
     match on_server_lost {
         ServerLostPolicy::Stop => {}
+        ServerLostPolicy::Reconnect => unreachable!(),
         ServerLostPolicy::FinishRunning => {
             let notify = {
                 let mut state = state.get_mut();
@@ -348,12 +441,12 @@ async fn finish_tasks_on_server_lost(state: WorkerStateRef) {
     }
 }
 
-async fn cancel_running_tasks_on_worker_end(state: WorkerStateRef) {
+async fn cancel_running_tasks_on_worker_end(state: WorkerStateRef) -> bool {
     let notify = {
         let mut state = state.get_mut();
         state.drop_non_running_tasks();
         if state.running_tasks.is_empty() {
-            return;
+            return true;
         }
         for task in state.running_tasks.values_mut() {
             task.cancel();
@@ -366,9 +459,11 @@ async fn cancel_running_tasks_on_worker_end(state: WorkerStateRef) {
     match tokio::time::timeout(MAX_WAIT_FOR_RUNNING_TASKS_SHUTDOWN, notify.notified()).await {
         Ok(_) => {
             log::info!("All running tasks were stopped");
+            true
         }
         Err(_) => {
             log::info!("Timed out while waiting for running tasks to stop");
+            false
         }
     }
 }
@@ -432,6 +527,10 @@ async fn retract_check_process(check_interval: Duration, state_ref: WrappedRcRef
 
 pub(crate) fn process_worker_message(state: &mut WorkerState, message: ToWorkerMessage) -> bool {
     match message {
+        ToWorkerMessage::核对运行实例(轮次) => {
+            let 任务 = state.running_tasks.values().map(|运行| (运行.task.id, 运行.task.instance_id, 运行.rv_id, 运行.task.node_list.clone())).collect();
+            state.comm().send_message_to_server(FromWorkerMessage::运行实例 { 轮次, 任务 });
+        }
         ToWorkerMessage::ComputeTasks(msg) => {
             compute_tasks(state, msg);
         }
@@ -476,19 +575,22 @@ pub(crate) fn process_worker_message(state: &mut WorkerState, message: ToWorkerM
 /// Runs until there are messages coming from the server.
 async fn worker_message_loop(
     state_ref: WorkerStateRef,
-    mut stream: impl Stream<Item = Result<BytesMut, std::io::Error>> + Unpin,
-    mut opener: Option<StreamOpener>,
+    stream: &mut (impl Stream<Item = Result<BytesMut, std::io::Error>> + Unpin),
+    opener: &mut Option<StreamOpener>,
+    读超时: Option<Duration>,
 ) -> crate::Result<()> {
-    while let Some(data) = stream.next().await {
-        let data = data?;
-        let message: ToWorkerMessage = open_message(&mut opener, &data)?;
+    loop {
+        let data = if let Some(时限) = 读超时 { timeout(时限, stream.next()).await.map_err(|_| "工作者未收到服务端响应")? } else { stream.next().await };
+        let Some(data) = data else {
+            return Err("Server connection closed".into());
+        };
         let mut state = state_ref.get_mut();
-        if process_worker_message(&mut state, message) {
-            return Ok(());
+        if let Some(message) = state.comm().接收(opener, &data?)? {
+            if process_worker_message(&mut state, message) {
+                return Ok(());
+            }
         }
     }
-    log::debug!("Connection to server is closed");
-    Err("Server connection closed".into())
 }
 
 /// This is a background overview interval loop.

@@ -13,6 +13,14 @@ fn p_allocation_request() -> impl CharParser<AllocationRequest> {
     parse_exact_string("all")
         .map(|_| AllocationRequest::All)
         .or(parse_resource_amount()
+            .then_ignore(just(":"))
+            .then(parse_resource_amount())
+            .try_map(|(下限, 上限), span| {
+                let 请求 = AllocationRequest::显存范围(下限, 上限);
+                请求.validate().map_err(|错误| ParseError::custom(span, 错误.to_string()))?;
+                Ok(请求)
+            }))
+        .or(parse_resource_amount()
             .padded()
             .then(
                 choice((

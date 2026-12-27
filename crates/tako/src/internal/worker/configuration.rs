@@ -10,6 +10,7 @@ use std::time::Duration;
 pub enum ServerLostPolicy {
     Stop,
     FinishRunning,
+    Reconnect,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, Default)]

@@ -33,6 +33,8 @@ impl RunningServer {
                 client_host: host.clone(),
                 worker_host: host,
                 idle_timeout: None,
+                暂停派发: false,
+                计划交接: false,
                 client_port: None,
                 worker_port: None,
                 journal_path: None,

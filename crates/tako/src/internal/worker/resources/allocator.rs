@@ -136,6 +136,7 @@ impl ResourceAllocator {
                 | AllocationRequest::Scatter(amount)
                 | AllocationRequest::ForceCompact(amount)
                 | AllocationRequest::ForceTight(amount) => *amount <= max_alloc,
+                AllocationRequest::显存范围(下限, _) => *下限 <= max_alloc,
                 AllocationRequest::All => max_alloc == pool.full_size(),
             }
         }) {

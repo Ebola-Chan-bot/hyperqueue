@@ -1,14 +1,15 @@
 use std::rc::Rc;
 
 use bytes::Bytes;
+use orion::aead::streaming::StreamOpener;
 use tokio::sync::Notify;
 use tokio::sync::mpsc::UnboundedSender;
 
 use crate::WorkerId;
 use crate::events::EventProcessor;
 use crate::internal::common::{Map, WrappedRcRefCell};
-use crate::internal::messages::worker::ToWorkerMessage;
-use crate::internal::transfer::auth::serialize;
+use crate::internal::messages::worker::{FromWorkerMessage, ToWorkerMessage};
+use crate::internal::transfer::重放::{发送通道, 通道交接};
 
 pub trait Comm {
     fn send_worker_message(&mut self, worker_id: WorkerId, message: &ToWorkerMessage);
@@ -19,7 +20,7 @@ pub trait Comm {
 }
 
 pub struct CommSender {
-    workers: Map<WorkerId, UnboundedSender<Bytes>>,
+    workers: Map<WorkerId, 发送通道>,
     need_scheduling: bool,
     scheduler_wakeup: Rc<Notify>,
     client_events: Option<Box<dyn EventProcessor>>,
@@ -45,8 +46,28 @@ impl CommSenderRef {
 }
 
 impl CommSender {
-    pub fn add_worker(&mut self, worker_id: WorkerId, sender: UnboundedSender<Bytes>) {
-        assert!(self.workers.insert(worker_id, sender).is_none());
+    pub fn add_worker(&mut self, worker_id: WorkerId, sender: UnboundedSender<Bytes>, 可重连: bool) {
+        assert!(self.workers.insert(worker_id, 发送通道::new(sender, 可重连)).is_none());
+    }
+
+    pub fn 断开工作者(&mut self, 工作者: WorkerId) {
+        self.workers.get_mut(&工作者).unwrap().断开();
+    }
+
+    pub(crate) fn 交接通道(&self, 编号: WorkerId) -> Option<通道交接> {
+        self.workers.get(&编号)?.交接()
+    }
+
+    pub(crate) fn 恢复通道(&mut self, 编号: WorkerId, 记录: Option<通道交接>) {
+        self.workers.insert(编号, 发送通道::恢复(记录));
+    }
+
+    pub fn 重接工作者(&mut self, 工作者: WorkerId, 发送端: UnboundedSender<Bytes>) -> crate::Result<()> {
+        self.workers.get_mut(&工作者).ok_or("未找到可重连的工作者")?.重接(发送端)
+    }
+
+    pub fn 接收工作者消息(&mut self, 工作者: WorkerId, 解密端: &mut Option<StreamOpener>, 数据: &[u8]) -> crate::Result<Option<FromWorkerMessage>> {
+        self.workers.get_mut(&工作者).ok_or("未找到工作者连接")?.接收(解密端, 数据)
     }
 
     pub fn remove_worker(&mut self, worker_id: WorkerId) {
@@ -69,23 +90,12 @@ impl CommSender {
 
 impl Comm for CommSender {
     fn send_worker_message(&mut self, worker_id: WorkerId, message: &ToWorkerMessage) {
-        let data = serialize(&message).unwrap();
-        self.workers
-            .get(&worker_id)
-            .unwrap()
-            .send(data.into())
-            .expect("Send to worker failed");
+        self.workers.get_mut(&worker_id).unwrap().发送(message);
     }
 
     fn broadcast_worker_message(&mut self, message: &ToWorkerMessage) {
-        if self.workers.is_empty() {
-            return;
-        }
-        let data: Bytes = serialize(&message).unwrap().into();
-        for (worker_id, sender) in &self.workers {
-            if sender.send(data.clone()).is_err() {
-                log::error!("Failed to send message to worker: {worker_id}");
-            }
+        for 连接 in self.workers.values_mut() {
+            连接.发送(message);
         }
     }
 
@@ -102,3 +112,4 @@ impl Comm for CommSender {
         self.client_events.as_mut().unwrap().as_mut()
     }
 }
+

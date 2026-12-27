@@ -1,3 +1,4 @@
+use bytes::Bytes;
 use std::fmt;
 
 use crate::gateway::{DrainMode, LostWorkerReason, WorkerRuntimeInfo};
@@ -99,6 +100,9 @@ pub struct Worker {
     // COLD DATA move it into a box (?)
     pub(crate) last_heartbeat: Instant,
     pub(crate) configuration: WorkerConfiguration,
+    pub(crate) 重连标识: Option<[u8; 16]>,
+    pub(crate) 注册回复: Option<Bytes>,
+    pub(crate) orphaned: bool,
 }
 
 impl fmt::Debug for Worker {
@@ -218,7 +222,7 @@ impl Worker {
         (match &self.assignment {
             WorkerAssignment::Sn(a) => a.assigned_tasks.is_empty(),
             WorkerAssignment::Mn(_a) => false,
-        }) && !self.is_stopping()
+        }) && !self.is_stopping() && !self.orphaned
     }
 
     pub fn insert_sn_task(&mut self, task_id: TaskId, rq: &ResourceRequest) {
@@ -348,7 +352,7 @@ impl Worker {
     }
 
     pub fn is_draining(&self) -> bool {
-        self.drain.is_some()
+        self.drain.is_some() || self.orphaned
     }
 
     /// Returns true if the worker is drained with `stop_when_idle`, has nothing to compute
@@ -409,6 +413,9 @@ impl Worker {
             resources,
             flags: WorkerFlags::empty(),
             stop_reason: None,
+            重连标识: None,
+            注册回复: None,
+            orphaned: false,
             drain: None,
             drain_retracting: Vec::new(),
             last_heartbeat: now,

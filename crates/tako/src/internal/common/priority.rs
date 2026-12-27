@@ -40,6 +40,10 @@ impl Priority {
         Self(value)
     }
 
+    pub(crate) fn 显存排序键(self, 妥协: bool) -> u128 {
+        self.0 as u128 + (1u128 << 32) - ((妥协 as u128) << 32)
+    }
+
     pub fn from_user_priority(user_priority: UserPriority) -> Self {
         // We want to set user priority as high 32b bits (low bits are scheduler priority)
         // We also need to invert sign bit (via ^0x8000_0000) to make sure to maintain ordering

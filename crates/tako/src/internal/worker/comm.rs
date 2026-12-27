@@ -1,12 +1,13 @@
-use crate::comm::serialize;
-use crate::internal::messages::worker::FromWorkerMessage;
+use crate::internal::messages::worker::{FromWorkerMessage, ToWorkerMessage};
+use crate::internal::transfer::重放::发送通道;
 use bytes::Bytes;
+use orion::aead::streaming::StreamOpener;
 use std::rc::Rc;
 use tokio::sync::Notify;
 use tokio::sync::mpsc::UnboundedSender;
 
 pub struct RealWorkerComm {
-    sender: Option<UnboundedSender<Bytes>>,
+    通道: 发送通道,
     worker_is_empty_notify: Option<Rc<Notify>>,
 }
 
@@ -17,9 +18,9 @@ pub enum WorkerComm {
 }
 
 impl WorkerComm {
-    pub fn new(sender: UnboundedSender<Bytes>) -> Self {
+    pub fn new(sender: UnboundedSender<Bytes>, 可重连: bool) -> Self {
         WorkerComm::Real(RealWorkerComm {
-            sender: Some(sender),
+            通道: 发送通道::new(sender, 可重连),
             worker_is_empty_notify: None,
         })
     }
@@ -40,14 +41,8 @@ impl WorkerComm {
     pub fn send_message_to_server(&mut self, message: FromWorkerMessage) {
         match self {
             Self::Real(comm) => {
-                if let Some(sender) = comm.sender.as_ref() {
-                    if sender.send(serialize(&message).unwrap().into()).is_err() {
-                        log::debug!("Message could not be sent to server");
-                    }
-                } else {
-                    log::debug!(
-                        "Attempting to send a message to server, but server has already disconnected"
-                    );
+                if comm.通道.已连接() || !matches!(message, FromWorkerMessage::Heartbeat | FromWorkerMessage::Overview(_)) {
+                    comm.通道.发送(&message);
                 }
             }
             #[cfg(test)]
@@ -78,9 +73,49 @@ impl WorkerComm {
 
     pub fn drop_sender(&mut self) {
         match self {
-            Self::Real(comm) => comm.sender = None,
+            Self::Real(comm) => comm.通道.断开(),
             #[cfg(test)]
             WorkerComm::Test(_) => {}
+        }
+    }
+
+    pub fn 已连接(&self) -> bool {
+        match self {
+            Self::Real(comm) => comm.通道.已连接(),
+            #[cfg(test)]
+            Self::Test(_) => true,
+        }
+    }
+
+    pub fn 重接(&mut self, 发送端: UnboundedSender<Bytes>) -> crate::Result<()> {
+        match self {
+            Self::Real(comm) => comm.通道.重接(发送端),
+            #[cfg(test)]
+            Self::Test(_) => unreachable!(),
+        }
+    }
+
+    pub fn 接收(&mut self, 解密端: &mut Option<StreamOpener>, 数据: &[u8]) -> crate::Result<Option<ToWorkerMessage>> {
+        match self {
+            Self::Real(comm) => comm.通道.接收(解密端, 数据),
+            #[cfg(test)]
+            Self::Test(_) => unreachable!(),
+        }
+    }
+
+    pub fn 全部已确认(&self) -> bool {
+        match self {
+            Self::Real(comm) => comm.通道.全部已确认(),
+            #[cfg(test)]
+            Self::Test(_) => unreachable!(),
+        }
+    }
+
+    pub fn 仅接收确认(&mut self, 解密端: &mut Option<StreamOpener>, 数据: &[u8]) -> crate::Result<()> {
+        match self {
+            Self::Real(comm) => comm.通道.仅接收确认::<ToWorkerMessage>(解密端, 数据),
+            #[cfg(test)]
+            Self::Test(_) => unreachable!(),
         }
     }
 

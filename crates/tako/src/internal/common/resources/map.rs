@@ -1,7 +1,7 @@
 use crate::gateway::ResourceRequestVariants as ClientResourceRequestVariants;
 use crate::internal::common::Map;
 use crate::internal::common::resources::{ResourceId, ResourceRqId};
-use crate::resources::{ResourceAllocRequest, ResourceRequest, ResourceRequestVariants};
+use crate::resources::{AllocationRequest, ResourceAllocRequest, ResourceRequest, ResourceRequestVariants};
 use serde::{Deserialize, Serialize};
 
 pub const CPU_RESOURCE_ID: ResourceId = ResourceId(0);
@@ -41,7 +41,7 @@ impl GlobalResourceMapping {
                 .variants
                 .iter()
                 .map(|rq| {
-                    ResourceRequest::new(
+                    let mut 请求 = ResourceRequest::new(
                         rq.n_nodes,
                         rq.min_time,
                         rq.resources
@@ -55,7 +55,11 @@ impl GlobalResourceMapping {
                             })
                             .collect(),
                         rq.weight,
-                    )
+                    );
+                    if rq.resources.iter().any(|资源| matches!(资源.policy, AllocationRequest::显存范围(_, _))) {
+                        请求.设置显卡资源(Some(self.get_or_create_resource_id("gpus")));
+                    }
+                    请求
                 })
                 .collect(),
         )

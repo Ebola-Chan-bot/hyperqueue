@@ -3,7 +3,7 @@ use std::path::Path;
 use std::pin::Pin;
 use std::sync::Arc;
 
-use anyhow::{Context, anyhow};
+use anyhow::anyhow;
 use signal_hook::consts::{SIGINT, SIGTERM, SIGTSTP};
 use signal_hook::iterator::Signals;
 use tako::Error as DsError;
@@ -11,7 +11,7 @@ use tokio::net::lookup_host;
 use tokio::sync::Notify;
 
 use tako::WorkerId;
-use tako::worker::{WorkerConfiguration, run_worker};
+use tako::worker::{WorkerConfiguration, 运行可刷新入口工作者};
 
 use crate::common::manager::info::{ManagerInfo, ManagerType};
 use crate::common::manager::{pbs, slurm};
@@ -90,31 +90,25 @@ pub async fn initialize_worker(
     configuration: WorkerConfiguration,
 ) -> anyhow::Result<InitializedWorker> {
     log::info!("Starting hyperqueue worker");
-    let server_dir = ServerDir::open(server_directory).context("Cannot load server directory")?;
-    let record = server_dir.read_worker_access_record().with_context(|| {
-        format!(
-            "Cannot load access record from {:?}",
-            server_dir.access_filename()
-        )
-    })?;
-
     std::fs::create_dir_all(&configuration.work_dir)?;
 
-    let server_address = format!("{}:{}", record.worker.host, record.worker.port);
-    log::info!("Connecting to: {server_address}");
-
-    let server_addresses = lookup_host(&server_address)
-        .await
-        .context(format!("Cannot resolve server address `{server_address}`"))?
-        .collect::<Vec<_>>();
-    log::debug!("Resolved server to addresses {server_addresses:?}");
+    let 服务目录 = std::path::absolute(server_directory)?;
+    let 读取入口 = move || {
+        let 服务目录 = 服务目录.clone();
+        async move {
+            let 入口 = ServerDir::open(&服务目录).map_err(|错误| DsError::from(format!("无法读取 HQ 服务目录：{错误}")))?;
+            let 记录 = 入口.read_worker_access_record().map_err(|_| DsError::from(format!("无法读取工作者入口：{:?}", 入口.access_filename())))?;
+            let 地址 = format!("{}:{}", 记录.worker.host, 记录.worker.port);
+            let 候选地址 = lookup_host(&地址).await.map_err(|错误| DsError::from(format!("无法解析 HQ 服务地址 {地址}：{错误}")))?.collect::<Vec<_>>();
+            Ok((候选地址, 记录.worker.secret_key))
+        }
+    };
 
     log::debug!("Starting Tako worker ...");
     let stop_flag = Arc::new(Notify::new());
-    let ((worker_id, configuration), worker_future) = run_worker(
-        server_addresses,
+    let ((worker_id, configuration), worker_future) = 运行可刷新入口工作者(
+        读取入口,
         configuration,
-        record.worker.secret_key.clone(),
         |server_uid, worker_id| {
             let streamer_ref = StreamerRef::new(server_uid, worker_id);
             Box::new(HqTaskLauncher::new(streamer_ref))

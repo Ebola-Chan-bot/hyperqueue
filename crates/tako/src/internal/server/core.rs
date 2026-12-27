@@ -45,6 +45,10 @@ pub(crate) struct Core {
     task_queues: TaskQueues,
     worker_groups: Map<String, WorkerGroup>,
     scheduler_state: SchedulerState,
+    pub(crate) 暂停派发: bool,
+    pub(crate) 允许工作者重连: bool,
+    pub(crate) 要求工作者重连: bool,
+    pub(crate) 交接待核对: Map<WorkerId, [u8; 16]>,
 
     maximal_task_id: TaskId,
     worker_id_counter: u32,
@@ -90,6 +94,10 @@ impl CoreRef {
 }
 
 impl Core {
+    pub(crate) fn 禁止派发(&self) -> bool {
+        self.暂停派发 || !self.交接待核对.is_empty()
+    }
+
     #[inline]
     pub(crate) fn split_mut(&mut self) -> CoreSplitMut<'_> {
         CoreSplitMut {
@@ -167,6 +175,7 @@ impl Core {
     }
 
     pub fn remove_worker(&mut self, worker_id: WorkerId) -> Worker {
+        self.交接待核对.remove(&worker_id);
         let worker = self.workers.get_worker(worker_id);
         let group = self
             .worker_groups

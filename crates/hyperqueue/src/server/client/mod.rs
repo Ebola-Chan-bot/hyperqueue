@@ -331,6 +331,12 @@ pub async fn client_rpc_loop<
                         senders.events.flush_journal().await;
                         ToClientMessage::Finished
                     }
+                    FromClientMessage::恢复派发 => {
+                        match senders.server_control.恢复派发() {
+                            Ok(()) => ToClientMessage::Finished,
+                            Err(错误) => ToClientMessage::Error(错误.to_string()),
+                        }
+                    }
                     FromClientMessage::TaskExplain(request) => {
                         handle_task_explain(&state_ref, senders, request)
                     }

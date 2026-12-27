@@ -287,6 +287,19 @@ pub(crate) fn on_task_update(
     }
 }
 
+pub(crate) fn 保留失联工作者(core: &mut Core, comm: &mut impl Comm, worker_id: WorkerId) {
+    let CoreSplitMut { task_map, task_queues, worker_map, .. } = core.split_mut();
+    let 工作者 = worker_map.get_worker_mut(worker_id);
+    工作者.orphaned = true;
+    let 待撤回: Vec<_> = 工作者.sn_assignment().into_iter().flat_map(|分配| 分配.prefilled_tasks.iter().copied()).collect();
+    for 编号 in &待撤回 {
+        let 任务 = task_map.get_task(*编号);
+        task_queues.get_mut(任务.resource_rq_id).move_prefilled_task_to_ready(*编号);
+    }
+    process_retracted(task_map, worker_map, comm, 待撤回);
+    comm.ask_for_scheduling();
+}
+
 /// Sets the drain mode of the given workers.
 /// Workers are handled together because `stop_when_idle` needs a scan over all tasks.
 pub(crate) fn on_set_worker_drain(
@@ -612,7 +625,9 @@ pub(crate) fn on_retract_response(
     } = core.split_mut();
     let mut to_workers: Map<WorkerId, Vec<(TaskId, ResourceVariantId)>> = Map::new();
     for task_id in task_ids {
-        let task = task_map.get_task_mut(*task_id);
+        let Some(task) = task_map.find_task_mut(*task_id) else {
+            continue;
+        };
         if !matches!(task.state, TaskRuntimeState::Retracting { worker_id: w_id } if worker_id == w_id)
         {
             log::debug!("Retracted task {task_id} is in invalid state");

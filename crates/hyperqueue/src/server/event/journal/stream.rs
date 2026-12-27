@@ -42,7 +42,7 @@ pub fn start_event_streaming(
     writer: JournalWriter,
     log_path: &Path,
     flush_period: Duration,
-) -> (EventStreamSender, impl Future<Output = ()> + use<>) {
+) -> (EventStreamSender, impl Future<Output = anyhow::Result<()>> + use<>) {
     let (tx, rx) = create_event_stream_queue();
     let log_path = log_path.to_path_buf();
     let handle = std::thread::spawn(move || {
@@ -53,14 +53,16 @@ pub fn start_event_streaming(
             .build()
             .unwrap();
 
-        if let Err(error) = runtime.block_on(process) {
+        let result = runtime.block_on(process);
+        if let Err(error) = &result {
             log::error!("Event streaming has ended with an error: {error:?}");
         } else {
             log::debug!("Event streaming has finished successfully");
         }
+        result
     });
     let end_fut = async move {
-        handle.join().expect("Event streaming thread has crashed");
+        handle.join().map_err(|_| anyhow::anyhow!("账本写入线程异常退出"))?
     };
     (tx, end_fut)
 }

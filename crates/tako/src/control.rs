@@ -33,6 +33,10 @@ use crate::internal::server::worker::DEFAULT_WORKER_OVERVIEW_INTERVAL;
 use crate::resources::ResourceDescriptor;
 use crate::{TaskId, WorkerId};
 
+#[path = "交接.rs"]
+mod 交接;
+pub use 交接::调度交接;
+
 #[derive(Debug)]
 pub struct WorkerTypeQuery {
     /// If True indicates that we do not have all information about this worker
@@ -66,6 +70,36 @@ pub struct ServerRef {
 }
 
 impl ServerRef {
+    pub fn 恢复派发(&self) -> crate::Result<()> {
+        let 待核对 = self.core_ref.get().交接待核对.len();
+        if 待核对 > 0 {
+            return Err(format!("仍有 {待核对} 个原工作者未确认任务交接，拒绝恢复派发").into());
+        }
+        self.设置派发暂停(false);
+        Ok(())
+    }
+
+    pub fn 设置派发暂停(&self, 暂停: bool) {
+        self.core_ref.get_mut().暂停派发 = 暂停;
+        if !暂停 {
+            self.comm_ref.get_mut().ask_for_scheduling();
+        }
+    }
+
+    pub fn 启用工作者重连(&self) {
+        self.core_ref.get_mut().允许工作者重连 = true;
+    }
+
+    pub fn 启用计划交接(&self) {
+        let mut 核心 = self.core_ref.get_mut();
+        核心.允许工作者重连 = true;
+        核心.要求工作者重连 = true;
+    }
+
+    pub fn 计划交接(&self) -> bool {
+        self.core_ref.get().要求工作者重连
+    }
+
     pub fn get_worker_listen_port(&self) -> u16 {
         self.core_ref.get().get_worker_listen_port()
     }
@@ -168,6 +202,12 @@ impl ServerRef {
             query.descriptor.validate(!query.partial)?;
         }
         let mut core = self.core_ref.get_mut();
+        if core.禁止派发() {
+            return Ok(NewWorkerAllocationResponse {
+                single_node_workers_per_query: vec![0; queries.len()],
+                multi_node_allocations: Vec::new(),
+            });
+        }
         let mut comm = self.comm_ref.get_mut();
         if comm.get_scheduling_flag() {
             // Try to finish scheduling, at most 3 times

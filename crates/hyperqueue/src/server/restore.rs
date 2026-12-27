@@ -9,7 +9,7 @@ use crate::server::state::State;
 use crate::transfer::messages::{JobDescription, SubmitRequest};
 use crate::worker::start::RunningTaskContext;
 use std::path::Path;
-use tako::control::ServerRef;
+use tako::control::{ServerRef, 调度交接};
 use tako::gateway::TaskSubmit;
 use tako::resources::ResourceDescriptor;
 use tako::{InstanceId, ItemId, JobId, JobTaskId, Map, TaskId, WorkerId};
@@ -56,6 +56,8 @@ impl RestorerJob {
         job_id: JobId,
         state: &mut State,
         server_ref: &ServerRef,
+        交接: Option<&调度交接>,
+        已核实: &mut tako::Set<TaskId>,
     ) -> crate::Result<Vec<TaskSubmit>> {
         log::debug!("Restoring job {job_id}");
         let job = Job::new(job_id, self.job_desc, self.is_open);
@@ -89,6 +91,17 @@ impl RestorerJob {
                 if let (Some(task), Some(job_task)) =
                     (self.tasks.get(&task_id), job.tasks.get_mut(&task_id))
                 {
+                    if let Some(交接) = 交接 && let JobTaskState::Running { started_data } = &task.state {
+                        let 编号 = TaskId::new(job_id, task_id);
+                        let 实例 = started_data.context.instance_id;
+                        if !交接.运行实例(编号, 实例, &started_data.worker_ids, started_data.rv_id) || !已核实.insert(编号) {
+                            return Err(format!("任务 {编号} 的原实例、资源或工作者与账本不符，拒绝接管").into());
+                        }
+                        new_tasks.adjust_instance_id_and_crash_counters.insert(编号, (实例, task.crash_counter));
+                        job.counters.n_running_tasks += 1;
+                        job_task.state = task.state.clone();
+                        continue;
+                    }
                     if task.crash_counter > 0 || task.instance_id.is_some() {
                         new_tasks.adjust_instance_id_and_crash_counters.insert(
                             TaskId::new(job_id, task_id),
@@ -159,6 +172,14 @@ pub(crate) struct StateRestorer {
 }
 
 impl StateRestorer {
+    pub fn 有自动扩容队列(&self) -> bool {
+        !self.queues.is_empty()
+    }
+
+    pub fn 有运行任务(&self) -> bool {
+        self.jobs.values().any(|作业| 作业.tasks.values().any(|任务| matches!(任务.state, JobTaskState::Running { .. })))
+    }
+
     pub fn job_id_counter(&self) -> <JobId as ItemId>::IdType {
         self.max_job_id + 1
     }
@@ -180,10 +201,12 @@ impl StateRestorer {
         mut self,
         state: &mut State,
         server_ref: &ServerRef,
+        交接: Option<&调度交接>,
+        已核实: &mut tako::Set<TaskId>,
     ) -> crate::Result<(Vec<TaskSubmit>, Vec<Queue>)> {
         let mut jobs = Vec::new();
         for (job_id, job) in self.jobs {
-            let mut new_jobs = job.restore_job(job_id, state, server_ref)?;
+            let mut new_jobs = job.restore_job(job_id, state, server_ref, 交接, 已核实)?;
             jobs.append(&mut new_jobs);
         }
         let queues: Vec<Queue> = self

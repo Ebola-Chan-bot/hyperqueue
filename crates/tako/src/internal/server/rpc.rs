@@ -6,6 +6,7 @@ use futures::stream::{SplitSink, SplitStream};
 use futures::{Stream, StreamExt};
 use orion::aead::streaming::{StreamOpener, StreamSealer};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
 use tokio::time::timeout;
 use tokio_util::codec::{Framed, LengthDelimitedCodec};
 
@@ -20,7 +21,7 @@ use crate::internal::messages::worker::{
 use crate::internal::server::comm::{Comm, CommSenderRef};
 use crate::internal::server::core::{CoreRef, CoreSplitMut};
 use crate::internal::server::reactor::{
-    on_new_worker, on_remove_worker, on_retract_response, on_task_update,
+    on_new_worker, on_remove_worker, on_retract_response, on_task_update, 保留失联工作者,
 };
 use crate::internal::server::worker::{DEFAULT_WORKER_OVERVIEW_INTERVAL, Worker};
 use crate::internal::transfer::auth::{
@@ -59,17 +60,15 @@ pub(crate) async fn connection_initiator(
                     }
                 };
             match message {
-                ConnectionRegistration::Worker(msg) => {
-                    match worker_rpc_loop(&core_ref2, &comm_ref, connection, msg).await {
-                        Ok(_) => log::debug!("Connection ended: {address}"),
-                        Err(e) => log::warn!("Worker connection ended with: {e:?}"),
-                    }
-                }
                 ConnectionRegistration::Custom => {
                     if let Some(handler) = core_ref2.get().custom_conn_handler() {
                         handler(connection);
                     }
                 }
+                注册消息 => match worker_rpc_loop(&core_ref2, &comm_ref, connection, 注册消息).await {
+                    Ok(_) => log::debug!("Connection ended: {address}"),
+                    Err(e) => log::warn!("Worker connection ended with: {e:?}"),
+                },
             }
         });
     }
@@ -93,6 +92,15 @@ pub(crate) async fn worker_authentication(
         })??;
 
     let message: ConnectionRegistration = open_message(&mut opener, &message_data)?;
+    if matches!(message, ConnectionRegistration::Worker(_)) && core_ref.get().要求工作者重连 {
+        return Err("此计划交接服务只接受可重连工作者".into());
+    }
+    if matches!(message, ConnectionRegistration::注册可重连工作者 { .. } | ConnectionRegistration::重连工作者 { .. }) {
+        let core = core_ref.get();
+        if core.secret_key().is_none() || !core.允许工作者重连 {
+            return Err("此服务不接受可重连工作者：需要启用认证和重连".into());
+        }
+    }
 
     log::debug!("Worker registration from {address}");
 
@@ -106,49 +114,34 @@ pub(crate) async fn worker_authentication(
     Ok((connection, message))
 }
 
-async fn worker_rpc_loop(
+fn 注册工作者(
     core_ref: &CoreRef,
     comm_ref: &CommSenderRef,
-    connection: ConnectionDescriptor,
-    msg: RegisterWorker,
-) -> crate::Result<()> {
-    let worker_id = core_ref.get_mut().new_worker_id();
-    log::info!(
-        "Worker {} registered from {}",
-        worker_id,
-        connection.address
-    );
+    注册: RegisterWorker,
+    标识: Option<[u8; 16]>,
+    发送端: UnboundedSender<Bytes>,
+) -> crate::Result<WorkerId> {
+    let mut configuration = 注册.configuration;
+    if configuration.heartbeat_interval.as_millis() <= 150 {
+        return Err("工作者心跳间隔过短".into());
+    }
+    let 已注册 = 标识.and_then(|标识| core_ref.get().get_workers().find(|工作者| 工作者.重连标识 == Some(标识)).map(Worker::id));
+    if let Some(工作者) = 已注册 {
+        return 重接工作者(core_ref, comm_ref, 工作者, 标识.unwrap(), true, 发送端);
+    }
 
-    let heartbeat_interval = msg.configuration.heartbeat_interval;
-
-    log::debug!("Worker heartbeat interval: {heartbeat_interval:?}");
-
-    // Sanity that interval is not too small
-    assert!(heartbeat_interval.as_millis() > 150);
-
-    let mut configuration = msg.configuration;
     sync_worker_configuration(&mut configuration, *core_ref.get().idle_timeout());
-
-    let idle_timeout = configuration.idle_timeout;
-    let (queue_sender, queue_receiver) = tokio::sync::mpsc::unbounded_channel::<Bytes>();
-
-    {
+    let worker_id = {
         let mut core = core_ref.get_mut();
-
-        /* Make sure that all resources provided by Worker has an Id */
         for item in &configuration.resources.resources {
             core.get_or_create_resource_id(&item.name);
         }
-        let now = Instant::now();
-        let worker = Worker::new(
-            worker_id,
-            configuration.clone(),
-            &core.create_resource_map(),
-            now,
-        );
-
+        let worker_id = core.new_worker_id();
+        let mut worker = Worker::new(worker_id, configuration, &core.create_resource_map(), Instant::now());
+        worker.重连标识 = 标识;
         on_new_worker(&mut core, &mut *comm_ref.get_mut(), worker);
-    }
+        worker_id
+    };
 
     /* Send registration message, this has to be after on_new_worker
     because of registration of resources */
@@ -181,13 +174,54 @@ async fn worker_rpc_loop(
             },
         }
     };
-    queue_sender
-        .send(serialize(&message).unwrap().into())
-        .unwrap();
+    let 回复: Bytes = serialize(&message).unwrap().into();
+    if 标识.is_some() {
+        core_ref.get_mut().find_worker_mut(worker_id).unwrap().注册回复 = Some(回复.clone());
+    }
+    发送端.send(回复).unwrap();
+    comm_ref.get_mut().add_worker(worker_id, 发送端, 标识.is_some());
+    Ok(worker_id)
+}
 
-    comm_ref.get_mut().add_worker(worker_id, queue_sender);
-    let snd_loop =
-        forward_queue_to_sealed_sink(queue_receiver, connection.sender, connection.sealer);
+fn 重接工作者(core_ref: &CoreRef, comm_ref: &CommSenderRef, 工作者: WorkerId, 标识: [u8; 16], 重试注册: bool, 发送端: UnboundedSender<Bytes>) -> crate::Result<WorkerId> {
+    let mut core = core_ref.get_mut();
+    let worker = core.find_worker_mut(工作者).ok_or("原服务未保留此工作者，不能重接")?;
+    if worker.重连标识 != Some(标识) || !worker.orphaned {
+        return Err("重连标识不匹配或原连接尚未退出".into());
+    }
+    let 回复 = if 重试注册 {
+        worker.注册回复.clone().ok_or("此工作者已经完成注册")?
+    } else {
+        serialize(&工作者)?.into()
+    };
+    发送端.send(回复).map_err(|_| "重连接收端已关闭")?;
+    let mut comm = comm_ref.get_mut();
+    comm.重接工作者(工作者, 发送端)?;
+    worker.orphaned = false;
+    worker.last_heartbeat = Instant::now();
+    if let Some(轮次) = core.交接待核对.get_mut(&工作者) {
+        orion::util::secure_rand_bytes(轮次).map_err(|_| "无法生成交接轮次")?;
+        comm.send_worker_message(工作者, &ToWorkerMessage::核对运行实例(*轮次));
+    }
+    comm.ask_for_scheduling();
+    Ok(工作者)
+}
+
+async fn worker_rpc_loop(core_ref: &CoreRef, comm_ref: &CommSenderRef, connection: ConnectionDescriptor, 注册消息: ConnectionRegistration) -> crate::Result<()> {
+    let (queue_sender, queue_receiver) = unbounded_channel::<Bytes>();
+    let (worker_id, 可重连) = match 注册消息 {
+        ConnectionRegistration::Worker(注册) => (注册工作者(core_ref, comm_ref, 注册, None, queue_sender)?, false),
+        ConnectionRegistration::注册可重连工作者 { 注册, 标识 } => (注册工作者(core_ref, comm_ref, 注册, Some(标识), queue_sender)?, true),
+        ConnectionRegistration::重连工作者 { 工作者, 标识 } => (重接工作者(core_ref, comm_ref, 工作者, 标识, false, queue_sender)?, true),
+        ConnectionRegistration::Custom => unreachable!(),
+    };
+    let (heartbeat_interval, idle_timeout) = {
+        let core = core_ref.get();
+        let configuration = core.get_worker(worker_id).configuration();
+        (configuration.heartbeat_interval, configuration.idle_timeout)
+    };
+    log::info!("工作者 {worker_id} 已连接：{}", connection.address);
+    let mut snd_loop = std::pin::pin!(forward_queue_to_sealed_sink(queue_receiver, connection.sender, connection.sealer));
 
     let comm_ref2 = comm_ref.clone();
     let periodic_check = async move {
@@ -228,7 +262,7 @@ async fn worker_rpc_loop(
                 comm.send_worker_message(worker_id, &ToWorkerMessage::Stop);
             }
 
-            if let Some((_, stop)) = worker.stop_reason {
+            if !可重连 && let Some((_, stop)) = worker.stop_reason {
                 let delay = Duration::from_secs(60);
                 if now > stop + delay {
                     log::debug!("Stopping of worker timeout");
@@ -238,28 +272,37 @@ async fn worker_rpc_loop(
         }
     };
 
-    let reason = tokio::select! {
+    let (reason, 主动停止) = tokio::select! {
         result = worker_receive_loop(core_ref.clone(), comm_ref.clone(), worker_id, connection.receiver, connection.opener) => {
             log::debug!("Receive loop terminated ({result:?}), worker={worker_id}");
             if let Ok(Some(reason)) = result {
-                match reason {
+                (match reason {
                     WorkerStopReason::IdleTimeout => LostWorkerReason::IdleTimeout,
                     WorkerStopReason::TimeLimitReached => LostWorkerReason::TimeLimitReached,
                     WorkerStopReason::Interrupted => LostWorkerReason::ConnectionLost
-                }
+                }, true)
             } else {
-                LostWorkerReason::ConnectionLost
+                (LostWorkerReason::ConnectionLost, false)
             }
         }
-        e = snd_loop => {
+        e = &mut snd_loop => {
             log::debug!("Sending loop terminated: {e:?}, worker={worker_id}");
-            LostWorkerReason::ConnectionLost
+            (LostWorkerReason::ConnectionLost, false)
         }
         r = periodic_check => {
             log::debug!("Worker time check loop terminated, worker={worker_id}");
-            r
+            (r, false)
         }
     };
+
+    if 可重连 && !主动停止 {
+        let mut core = core_ref.get_mut();
+        let mut comm = comm_ref.get_mut();
+        comm.断开工作者(worker_id);
+        保留失联工作者(&mut core, &mut *comm, worker_id);
+        log::warn!("工作者 {worker_id} 失联，保留原任务分配，等待重连");
+        return Ok(());
+    }
 
     log::info!(
         "Worker {} ({}) connection closed: {}",
@@ -267,19 +310,20 @@ async fn worker_rpc_loop(
         connection.address,
         reason
     );
-    let mut core = core_ref.get_mut();
-    let mut comm = comm_ref.get_mut();
-    let reason = core
-        .get_worker(worker_id)
-        .stop_reason
-        .map(|(r, _)| r)
-        .unwrap_or(reason);
-    comm.remove_worker(worker_id);
-    on_remove_worker(&mut core, &mut *comm, worker_id, reason);
+    {
+        let mut core = core_ref.get_mut();
+        let mut comm = comm_ref.get_mut();
+        let reason = core.get_worker(worker_id).stop_reason.map(|(reason, _)| reason).unwrap_or(reason);
+        comm.remove_worker(worker_id);
+        on_remove_worker(&mut core, &mut *comm, worker_id, reason);
+    }
+    if 可重连 && 主动停止 {
+        timeout(Duration::from_secs(5), snd_loop).await.map_err(|_| "发送工作者停止确认超时")??;
+    }
     Ok(())
 }
 
-pub(crate) async fn worker_receive_loop<
+async fn worker_receive_loop<
     Reader: Stream<Item = Result<BytesMut, std::io::Error>> + Unpin,
 >(
     core_ref: CoreRef,
@@ -289,10 +333,17 @@ pub(crate) async fn worker_receive_loop<
     mut opener: Option<StreamOpener>,
 ) -> crate::Result<Option<WorkerStopReason>> {
     while let Some(message) = receiver.next().await {
-        let message: FromWorkerMessage = open_message(&mut opener, &message?)?;
         let mut core = core_ref.get_mut();
         let mut comm = comm_ref.get_mut();
+        let Some(message) = comm.接收工作者消息(worker_id, &mut opener, &message?)? else {
+            continue;
+        };
+        core.find_worker_mut(worker_id).unwrap().注册回复 = None;
         match message {
+            FromWorkerMessage::运行实例 { 轮次, 任务 } => {
+                core.核对交接(worker_id, 轮次, 任务)?;
+                comm.ask_for_scheduling();
+            }
             FromWorkerMessage::TaskUpdate(updates) => {
                 on_task_update(&mut core, &mut *comm, worker_id, updates);
             }

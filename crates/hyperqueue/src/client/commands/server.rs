@@ -74,6 +74,8 @@ pub enum ServerCommand {
     DebugDump(DebugDumpOpts),
     /// Wait until the server becomes available
     Wait(WaitOpts),
+    #[command(name = "resume-scheduling", about = "放行暂停的任务派发")]
+    恢复派发,
 }
 
 #[derive(Parser)]
@@ -104,6 +106,12 @@ pub struct ServerStartOpts {
     /// If the file already exists, the file is first used to restore the server state.
     #[arg(long)]
     journal: Option<PathBuf>,
+
+    #[arg(long = "start-paused", help = "启动后暂停派发，直到显式放行")]
+    暂停派发: bool,
+
+    #[arg(long = "handoff", requires = "journal", help = "计划换主：要求可重连工作者，停服时保存原任务归属")]
+    计划交接: bool,
 
     #[arg(
         long,
@@ -189,6 +197,12 @@ pub async fn command_server(gsettings: &GlobalSettings, opts: ServerOpts) -> any
         ServerCommand::GenerateAccess(opts) => command_server_generate_access(gsettings, opts),
         ServerCommand::DebugDump(opts) => debug_dump(gsettings, opts).await,
         ServerCommand::Wait(opts) => wait_for_server(gsettings, opts).await,
+        ServerCommand::恢复派发 => {
+            let mut session = get_client_session(gsettings.server_directory()).await?;
+            rpc_call!(session.connection(), FromClientMessage::恢复派发, ToClientMessage::Finished => ())
+                .await?;
+            Ok(())
+        }
     }
 }
 
@@ -220,6 +234,8 @@ async fn start_server(gsettings: &GlobalSettings, opts: ServerStartOpts) -> anyh
         client_host,
         worker_host,
         idle_timeout: opts.idle_timeout,
+        暂停派发: opts.暂停派发,
+        计划交接: opts.计划交接,
         client_port,
         worker_port,
         journal_path: opts.journal,

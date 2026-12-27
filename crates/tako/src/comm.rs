@@ -17,4 +17,6 @@ pub struct RegisterWorker {
 pub enum ConnectionRegistration {
     Worker(RegisterWorker),
     Custom,
+    注册可重连工作者 { 注册: RegisterWorker, 标识: [u8; 16] },
+    重连工作者 { 工作者: crate::WorkerId, 标识: [u8; 16] },
 }

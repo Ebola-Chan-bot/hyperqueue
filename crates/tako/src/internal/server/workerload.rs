@@ -77,7 +77,7 @@ impl WorkerResources {
     }
 
     pub(crate) fn is_capable_to_run_request(&self, request: &ResourceRequest) -> bool {
-        request.entries().iter().all(|r| {
+        !request.显存不足(self) && request.entries().iter().all(|r| {
             let ask = r.request.min_amount();
             let has = self.get(r.resource_id);
             ask <= has

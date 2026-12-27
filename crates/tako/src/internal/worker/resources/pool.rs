@@ -387,7 +387,7 @@ impl ResourcePool {
     ) -> ResourceAllocation {
         let pool = self.as_groups_mut();
         let (amount, indices) = match policy {
-            AllocationRequest::Compact(amount) | AllocationRequest::ForceCompact(amount) => (
+            AllocationRequest::Compact(amount) | AllocationRequest::ForceCompact(amount) | AllocationRequest::显存范围(amount, _) => (
                 *amount,
                 Self::claim_scatter_from_groups(*amount, pool, Some(group_set)),
             ),
@@ -434,7 +434,7 @@ impl ResourcePool {
                         // This should be unreachable as this is always claimed via coupled solver
                         unreachable!()
                     }
-                    AllocationRequest::Scatter(amount) => (
+                    AllocationRequest::Scatter(amount) | AllocationRequest::显存范围(amount, _) => (
                         *amount,
                         Self::claim_scatter_from_groups(*amount, pool, None),
                     ),

@@ -11,6 +11,9 @@ pub async fn handle_autoalloc_message(
     senders: &Senders,
     request: AutoAllocRequest,
 ) -> ToClientMessage {
+    if senders.server_control.计划交接() && !matches!(request, AutoAllocRequest::ListQueues) {
+        return ToClientMessage::Error("计划交接模式不能使用 HQ 原生 autoalloc；请使用外部计算分配".into());
+    }
     match request {
         AutoAllocRequest::ListQueues => {
             let queues = senders.autoalloc.get_queues();

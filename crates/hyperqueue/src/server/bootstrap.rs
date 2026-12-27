@@ -1,10 +1,14 @@
+use std::fs::{File, OpenOptions};
 use std::future::Future;
 use std::net::{Ipv4Addr, SocketAddr};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
 
 use anyhow::{Context, anyhow};
+use bincode::Options;
+use serde::{Deserialize, Serialize};
 use tokio::net::TcpListener;
 use tokio::sync::Notify;
 use tokio::task::LocalSet;
@@ -31,7 +35,8 @@ use orion::kdf::SecretKey;
 use rand::RngExt;
 use rand::distr::Alphanumeric;
 use std::time::Duration;
-use tako::WorkerId;
+use tako::control::调度交接;
+use tako::{Set, WorkerId};
 
 enum ServerStatus {
     Offline,
@@ -42,6 +47,8 @@ pub struct ServerConfig {
     pub client_host: String,
     pub worker_host: String,
     pub idle_timeout: Option<Duration>,
+    pub 暂停派发: bool,
+    pub 计划交接: bool,
     pub client_port: Option<u16>,
     pub worker_port: Option<u16>,
     pub journal_path: Option<PathBuf>,
@@ -153,6 +160,12 @@ pub async fn initialize_server(
     Senders,
 )> {
     let server_directory = gsettings.server_directory();
+    let 交接账本 = if server_cfg.计划交接 {
+        anyhow::ensure!(server_cfg.worker_secret_key.is_some() && server_cfg.client_secret_key.is_some(), "计划交接要求客户端和工作者都启用认证");
+        Some(server_cfg.journal_path.clone().context("计划交接必须启用 journal")?)
+    } else {
+        None
+    };
 
     let client_listener = TcpListener::bind(SocketAddr::new(
         Ipv4Addr::UNSPECIFIED.into(),
@@ -202,8 +215,7 @@ pub async fn initialize_server(
         journal_path: server_cfg.journal_path.clone(),
     });
 
-    let (events, event_stream_fut) =
-        prepare_event_management(&server_cfg, &server_uid, truncate_log).await?;
+    let (events, event_stream_fut) = prepare_event_management(&server_cfg, truncate_log).await?;
 
     let msd = Duration::from_millis(20);
     let (server_ref, comm_fut) = tako::server::server_start(
@@ -220,6 +232,15 @@ pub async fn initialize_server(
             ..Default::default()
         },
     )?;
+    if server_cfg.暂停派发 {
+        server_ref.设置派发暂停(true);
+    }
+    if server_cfg.journal_path.is_none() {
+        server_ref.启用工作者重连();
+    }
+    if 交接账本.is_some() {
+        server_ref.启用计划交接();
+    }
     let (autoalloc_service, autoalloc_process) =
         create_autoalloc_service(server_ref.clone(), queue_id_initial_value, events.clone());
 
@@ -237,7 +258,7 @@ pub async fn initialize_server(
             port: worker_port,
             secret_key: worker_key.clone(),
         },
-        server_uid,
+        server_uid.clone(),
     );
 
     let server_dir = ServerDir::create(server_directory, &record)?;
@@ -301,8 +322,9 @@ pub async fn initialize_server(
             let autoalloc_process = autoalloc_process;
         };
         let events = senders.events.clone();
+        events.on_server_start(&server_uid);
 
-        let result = tokio::select! {
+        let result: anyhow::Result<()> = tokio::select! {
             _ = stop_check => {
                 Ok(())
             }
@@ -327,18 +349,22 @@ pub async fn initialize_server(
         log::debug!("Shutting down event streaming");
 
         events.on_server_stop();
-        event_stream_fut.await;
-
-        result
+        event_stream_fut.await?;
+        result?;
+        if let Some(账本) = 交接账本 {
+            let 保存 = 交接记录 { 账本摘要: 账本摘要(&账本)?, 调度: senders.server_control.导出交接() };
+            写入交接记录(&账本, Some(保存))?;
+            log::info!("计划交接记录已持久化");
+        }
+        Ok(())
     };
     Ok((fut, end_flag_ret, state_ref2, senders2))
 }
 
 async fn prepare_event_management(
     server_cfg: &ServerConfig,
-    server_uid: &str,
     truncate_log: Option<u64>,
-) -> anyhow::Result<(EventStreamer, Pin<Box<dyn Future<Output = ()>>>)> {
+) -> anyhow::Result<(EventStreamer, Pin<Box<dyn Future<Output = anyhow::Result<()>>>>)> {
     Ok(if let Some(ref log_path) = server_cfg.journal_path {
         let writer = JournalWriter::create_or_append(log_path, truncate_log).map_err(|error| {
             anyhow!(
@@ -349,25 +375,99 @@ async fn prepare_event_management(
 
         let (tx, stream_fut) =
             start_event_streaming(writer, log_path, server_cfg.journal_flush_period);
-        let streamer = EventStreamer::new(Some(tx));
-        streamer.on_server_start(server_uid);
-        (streamer, Box::pin(stream_fut))
+        (EventStreamer::new(Some(tx)), Box::pin(stream_fut))
     } else {
         (
             EventStreamer::new(None),
-            Box::pin(futures::future::ready(())),
+            Box::pin(futures::future::ready(Ok(()))),
         )
     })
+}
+
+#[derive(Serialize, Deserialize)]
+struct 交接记录 {
+    账本摘要: Vec<u8>,
+    调度: 调度交接,
+}
+
+const 交接版本: u32 = 1;
+
+fn 交接编码() -> impl Options {
+    bincode::DefaultOptions::new().with_fixint_encoding().with_limit(1 << 30)
+}
+
+fn 账本摘要(路径: &Path) -> anyhow::Result<Vec<u8>> {
+    let 文件 = File::open(路径).context("无法打开交接账本")?;
+    let 摘要 = orion::hash::digest_from_reader(文件).map_err(|_| anyhow!("无法读取交接账本摘要"))?;
+    Ok(摘要.as_ref().to_vec())
+}
+
+fn 读取交接记录(账本: &Path, 启用: bool) -> anyhow::Result<Option<调度交接>> {
+    let 路径 = 账本.with_added_extension("handoff");
+    let 文件 = match OpenOptions::new().read(true).custom_flags(nix::libc::O_NOFOLLOW).open(&路径) {
+        Ok(文件) => 文件,
+        Err(错误) if 错误.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(错误) => return Err(错误).context("无法打开交接记录"),
+    };
+    anyhow::ensure!(启用, "存在计划交接记录，必须通过 --handoff 启动；拒绝普通重排");
+    let 属性 = 文件.metadata()?;
+    anyhow::ensure!(属性.is_file() && 属性.nlink() == 1 && 属性.mode() & 0o077 == 0, "交接记录必须是私有的普通文件");
+    let mut 输入 = std::io::BufReader::new(文件);
+    let 版本: u32 = 交接编码().deserialize_from(&mut 输入).context("无法读取交接版本")?;
+    anyhow::ensure!(版本 == 交接版本, "不支持此交接记录版本");
+    let 记录: Option<交接记录> = 交接编码().deserialize_from(输入).context("无法读取交接记录")?;
+    let 记录 = 记录.context("上一次服务未完成计划交接，拒绝重派可能仍在运行的任务")?;
+    anyhow::ensure!(记录.账本摘要 == 账本摘要(账本)?, "交接记录与 journal 不匹配；拒绝恢复派发");
+    Ok(Some(记录.调度))
+}
+
+fn 写入交接记录(账本: &Path, 内容: Option<交接记录>) -> anyhow::Result<()> {
+    let 父目录 = 账本.parent().filter(|目录| !目录.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    let mut 临时 = tempfile::NamedTempFile::new_in(父目录).context("无法创建交接记录")?;
+    交接编码().serialize_into(临时.as_file_mut(), &交接版本)?;
+    交接编码().serialize_into(临时.as_file_mut(), &内容)?;
+    临时.as_file().sync_all()?;
+    临时.persist(账本.with_added_extension("handoff")).context("无法发布交接记录")?;
+    File::open(父目录)?.sync_all()?;
+    Ok(())
+}
+
+fn 独占账本(路径: &Path) -> anyhow::Result<File> {
+    match std::fs::symlink_metadata(路径) {
+        Ok(属性) if 属性.is_file() && 属性.nlink() == 1 => {}
+        Err(错误) if 错误.kind() == std::io::ErrorKind::NotFound => {}
+        Ok(_) => anyhow::bail!("HQ 账本必须是无链接的普通文件：{}", 路径.display()),
+        Err(错误) => return Err(错误).context("无法检查 HQ 账本文件"),
+    }
+    let 锁路径 = 路径.with_added_extension("lock");
+    let 锁 = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(&锁路径)
+        .with_context(|| format!("无法打开 HQ 账本锁：{}", 锁路径.display()))?;
+    锁.try_lock()
+        .with_context(|| format!("无法独占 HQ 账本：{}", 路径.display()))?;
+    Ok(锁)
 }
 
 async fn start_server(
     gsettings: &GlobalSettings,
     mut server_cfg: ServerConfig,
 ) -> anyhow::Result<()> {
+    let _账本锁 = server_cfg.journal_path.as_deref().map(独占账本).transpose()?;
+    let 交接 = server_cfg.journal_path.as_deref().map(|账本| 读取交接记录(账本, server_cfg.计划交接)).transpose()?.flatten();
+    let 交接账本 = server_cfg.journal_path.clone().filter(|_| server_cfg.计划交接);
     let restorer = if server_cfg.journal_path.as_ref().is_some_and(|p| p.exists()) {
         log::info!("Loading journal ...");
         let mut restorer = StateRestorer::default();
         restorer.load_event_file(server_cfg.journal_path.as_ref().unwrap())?;
+        if server_cfg.计划交接 {
+            anyhow::ensure!(!restorer.有自动扩容队列(), "计划交接暂不支持 HQ 原生 autoalloc 队列");
+            anyhow::ensure!(交接.is_some() || !restorer.有运行任务(), "旧账本有未确认的运行任务，必须先收尾，不能直接启用计划交接");
+        }
         if restorer.truncate_size().is_some() {
             log::warn!(
                 "Journal contains not fully written data; they will be removed from the log"
@@ -381,6 +481,9 @@ async fn start_server(
     } else {
         None
     };
+    if 交接.is_some() {
+        server_cfg.暂停派发 = true;
+    }
 
     let (fut, _, state_ref, senders) = initialize_server(
         gsettings,
@@ -393,24 +496,26 @@ async fn start_server(
         restorer.as_ref().and_then(|r| r.truncate_size()),
     )
     .await?;
+    let mut 已核实 = Set::default();
+    if let Some(交接) = &交接 {
+        交接.预装资源(&senders.server_control)?;
+    }
     let new_tasks_and_queues = if let Some(restorer) = restorer {
         let mut state = state_ref.get_mut();
         let ra = &senders.server_control;
         state.restore_state(&restorer);
-        Some(restorer.restore_jobs_and_queues(&mut state, ra)?)
+        Some(restorer.restore_jobs_and_queues(&mut state, ra, 交接.as_ref(), &mut 已核实)?)
     } else {
         None
     };
     let local_set = LocalSet::new();
 
     if let Some((new_tasks, new_queues)) = new_tasks_and_queues {
+        for new in new_tasks {
+            senders.server_control.add_new_tasks(new)?;
+        }
         let server_dir = gsettings.server_directory().to_path_buf();
         local_set.spawn_local(async move {
-            log::debug!("Restoring old tasks into Tako");
-            for new in new_tasks {
-                senders.server_control.add_new_tasks(new).unwrap();
-            }
-            log::debug!("Restoration of old tasks is completed");
             for queue in new_queues {
                 // A queue can fail to restore e.g. when its backend is not available in this
                 // build or its configuration (such as a required environment variable) is
@@ -436,6 +541,20 @@ async fn start_server(
             log::info!("State restoration completed");
         });
     };
+    if let Some(交接) = 交接 {
+        {
+            let mut state = state_ref.get_mut();
+            for (编号, 配置, 排空) in 交接.工作者配置() {
+                let mut 节点 = crate::server::worker::Worker::new(编号, 配置.clone());
+                节点.set_drain(排空, Utc::now());
+                state.add_worker(节点);
+            }
+        }
+        交接.恢复(&senders.server_control, &已核实)?;
+    }
+    if let Some(账本) = 交接账本 {
+        写入交接记录(&账本, None)?;
+    }
     local_set.run_until(fut).await?;
 
     // Delete symlink to mark that the server is no longer active

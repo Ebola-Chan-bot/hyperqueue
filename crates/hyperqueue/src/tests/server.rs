@@ -50,6 +50,8 @@ where
         worker_host: "localhost".to_string(),
         client_host: "localhost".to_string(),
         idle_timeout: None,
+        暂停派发: false,
+        计划交接: false,
         client_port: None,
         worker_port: None,
         journal_path: None,

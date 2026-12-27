@@ -167,6 +167,13 @@ fn process_proactive_filling(core: &mut Core, mapping: &mut WorkerTaskMapping) {
         scheduler_state,
         ..
     } = core.split_mut();
+    let 有妥协 = task_queues.iter().filter(|队列| !队列.is_empty()).any(|队列| {
+        let 请求 = request_map.get(队列.resource_rq_id);
+        worker_map.get_workers().any(|节点| 请求.requests().iter().any(|变体| 节点.resources.is_capable_to_run_request(变体) && 变体.显存妥协(&节点.resources)))
+    });
+    if 有妥协 {
+        return;
+    }
     let max_prefill = scheduler_state.config.proactive_filling_max as u64;
     if max_prefill == 0 {
         // Prefill explicitly disabled.

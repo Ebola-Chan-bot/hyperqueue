@@ -18,10 +18,14 @@ pub enum AllocationRequest {
     ForceCompact(ResourceAmount),
     ForceTight(ResourceAmount),
     All,
+    显存范围(ResourceAmount, ResourceAmount),
 }
 
 impl AllocationRequest {
     pub fn validate(&self) -> crate::Result<()> {
+        if let Self::显存范围(下限, 上限) = self && (下限.is_zero() || 下限 > 上限) {
+            return Err(DsError::GenericError("显存范围必须满足 0 < 下限 <= 上限".into()));
+        }
         if self.amount_or_none_if_all().is_some_and(|a| a.is_zero()) {
             Err(DsError::GenericError(
                 "Zero resources cannot be requested".to_string(),
@@ -42,6 +46,7 @@ impl AllocationRequest {
             | AllocationRequest::Tight(amount)
             | AllocationRequest::ForceTight(amount)
             | AllocationRequest::Scatter(amount) => Some(*amount),
+            AllocationRequest::显存范围(下限, _) => Some(*下限),
             AllocationRequest::All => None,
         }
     }
@@ -57,6 +62,7 @@ impl AllocationRequest {
             | AllocationRequest::Tight(amount)
             | AllocationRequest::ForceTight(amount)
             | AllocationRequest::Scatter(amount) => *amount,
+            AllocationRequest::显存范围(下限, _) => *下限,
             AllocationRequest::All => all,
         }
     }
@@ -67,7 +73,7 @@ impl AllocationRequest {
             | AllocationRequest::ForceCompact(_)
             | AllocationRequest::Tight(_)
             | AllocationRequest::ForceTight(_) => true,
-            AllocationRequest::Scatter(_) | AllocationRequest::All => false,
+            AllocationRequest::Scatter(_) | AllocationRequest::All | AllocationRequest::显存范围(_, _) => false,
         }
     }
 
@@ -77,6 +83,7 @@ impl AllocationRequest {
             AllocationRequest::Compact(_)
             | AllocationRequest::Tight(_)
             | AllocationRequest::Scatter(_)
+            | AllocationRequest::显存范围(_, _)
             | AllocationRequest::All => false,
         }
     }
@@ -91,6 +98,7 @@ impl fmt::Display for AllocationRequest {
             AllocationRequest::ForceTight(amount) => write!(f, "{amount} tight!"),
             AllocationRequest::Scatter(amount) => write!(f, "{amount} scatter"),
             AllocationRequest::All => write!(f, "all"),
+            AllocationRequest::显存范围(下限, 上限) => write!(f, "{下限}:{上限}"),
         }
     }
 }
@@ -148,6 +156,8 @@ pub struct ResourceRequest {
     min_time: TimeRequest,
 
     weight: ResourceWeight,
+    #[serde(default)]
+    显卡资源: Option<ResourceId>,
 }
 
 impl ResourceRequest {
@@ -163,11 +173,36 @@ impl ResourceRequest {
             resources,
             min_time: time,
             weight,
+            显卡资源: None,
         }
     }
 
     pub fn weight(&self) -> ResourceWeight {
         self.weight
+    }
+
+    pub(crate) fn 设置显卡资源(&mut self, 显卡资源: Option<ResourceId>) {
+        self.显卡资源 = 显卡资源;
+    }
+
+    fn 显存低于边界(&self, 节点资源: &WorkerResources, 检查上限: bool) -> bool {
+        let 任务卡数 = self.显卡资源.and_then(|资源| self.get_amount(资源)).map(|数量| 数量.total_fractions() as u128).unwrap_or(1).max(1);
+        let 节点卡数 = self.显卡资源.map(|资源| 节点资源.get(资源).total_fractions() as u128).unwrap_or(1).max(1);
+        self.resources.iter().any(|资源| {
+            if let AllocationRequest::显存范围(下限, 上限) = 资源.request {
+                let 边界 = if 检查上限 { 上限 } else { 下限 };
+                return 节点资源.get(资源.resource_id).total_fractions() as u128 * 任务卡数 < 边界.total_fractions() as u128 * 节点卡数;
+            }
+            false
+        })
+    }
+
+    pub(crate) fn 显存妥协(&self, 节点资源: &WorkerResources) -> bool {
+        self.显存低于边界(节点资源, true)
+    }
+
+    pub(crate) fn 显存不足(&self, 节点资源: &WorkerResources) -> bool {
+        self.显存低于边界(节点资源, false)
     }
 
     pub fn is_multi_node(&self) -> bool {
